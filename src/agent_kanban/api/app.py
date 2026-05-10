@@ -13,10 +13,12 @@ from fastapi import FastAPI
 
 from agent_kanban.api import events as events_router
 from agent_kanban.api import repos as repos_router
+from agent_kanban.api import sse as sse_router
 from agent_kanban.api import stage_runs as stage_runs_router
 from agent_kanban.api import tasks as tasks_router
 from agent_kanban.config import AgentKanbanConfig, load_config
 from agent_kanban.db import init_db, make_engine, make_session_factory
+from agent_kanban.log_broker import LogBroker
 
 
 @asynccontextmanager
@@ -27,6 +29,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     init_db(engine)
     app.state.engine = engine
     app.state.session_factory = make_session_factory(engine)
+    app.state.log_broker = LogBroker()
     yield
 
 
@@ -38,4 +41,5 @@ def create_app(*, config: AgentKanbanConfig | None = None, engine=None) -> FastA
     app.include_router(repos_router.router)
     app.include_router(tasks_router.router)
     app.include_router(stage_runs_router.router)
+    app.include_router(sse_router.router)
     return app
