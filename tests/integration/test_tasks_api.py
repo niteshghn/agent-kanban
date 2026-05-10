@@ -93,3 +93,11 @@ def test_discard_archives_and_removes_worktree(client, session, monkeypatch):
     assert r.status_code == 200
     assert r.json()["state"] == "ARCHIVED"
     assert called["task_id"] == task["id"]
+
+
+def test_events_includes_task_created(client):
+    repo_id = _make_repo(client)
+    task = client.post("/tasks", json={"title": "x", "repo_id": repo_id}).json()
+    r = client.get(f"/tasks/{task['id']}/events")
+    kinds = [e["kind"] for e in r.json()]
+    assert "task.created" in kinds
