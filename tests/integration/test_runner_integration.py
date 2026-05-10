@@ -111,6 +111,38 @@ async def test_failed_sets_needs_attention(session, tmp_repo, tmp_path, session_
     assert refreshed.state == "IN_PROGRESS"  # state did not advance
 
 
+async def test_setup_failure_marks_task_needs_attention(
+    session, tmp_repo, tmp_path, session_factory
+):
+    """Pre-row-creation failures (e.g. worktree create fails) must mark the task
+    needs_attention with a reason — never silently abandon it."""
+    cfg = AgentKanbanConfig()
+    cfg.runtime.log_dir = tmp_path / "logs"
+    runner = RunnerService(
+        session_factory=session_factory,
+        config=cfg,
+        worktree_manager=WorktreeManager(tmp_path / "wt-root"),
+        log_broker=LogBroker(),
+        adapter_factory=fake_factory("echo unused"),
+    )
+    task = _seed(session, tmp_repo)
+    repo = session.get(Repo, task.repo_id)
+    repo.path = "/nonexistent/path/that/does/not/exist"
+    session.commit()
+
+    item = __import__("agent_kanban.runner", fromlist=["_QueuedStage"])._QueuedStage(
+        task.id, "code", None
+    )
+    await runner._run_one(item)
+
+    session.expire_all()
+    refreshed = session.get(Task, task.id)
+    assert refreshed.needs_attention is True
+    assert "setup failed" in refreshed.attention_reason
+    assert "code" in refreshed.attention_reason
+    assert len(refreshed.stage_runs) == 0
+
+
 async def test_test_pass_opens_pr(session, tmp_repo, tmp_path, session_factory):
     cfg = AgentKanbanConfig()
     cfg.runtime.log_dir = tmp_path / "logs"

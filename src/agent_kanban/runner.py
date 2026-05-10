@@ -88,53 +88,57 @@ class RunnerService:
 
     async def _execute_stage(self, item: _QueuedStage) -> None:
         # 1. Load task and ensure worktree
-        with self._sf() as s:
-            task = s.get(Task, item.task_id)
-            if not task:
-                log.warning("task %s missing", item.task_id)
-                return
-            agent_name = self._agent_for(task, item.stage)
-            adapter = self._adapter_factory(agent_name, self._config.agents)
-            await self._ensure_worktree(s, task)
+        try:
+            with self._sf() as s:
+                task = s.get(Task, item.task_id)
+                if not task:
+                    log.warning("task %s missing", item.task_id)
+                    return
+                agent_name = self._agent_for(task, item.stage)
+                adapter = self._adapter_factory(agent_name, self._config.agents)
+                await self._ensure_worktree(s, task)
 
-            prior = self._gather_prior(s, task, item.stage)
-            prompt = build_prompt(
-                stage=item.stage,
-                task={
-                    "title": task.title,
-                    "description": task.description,
-                    "worktree_path": task.worktree_path,
-                    "base_branch": task.base_branch,
-                },
-                prior_runs=prior,
-                retry_notes=item.retry_notes,
-            )
+                prior = self._gather_prior(s, task, item.stage)
+                prompt = build_prompt(
+                    stage=item.stage,
+                    task={
+                        "title": task.title,
+                        "description": task.description,
+                        "worktree_path": task.worktree_path,
+                        "base_branch": task.base_branch,
+                    },
+                    prior_runs=prior,
+                    retry_notes=item.retry_notes,
+                )
 
-            log_path = self._log_path()
-            run = StageRun(
-                task_id=task.id,
-                stage=item.stage,
-                agent=agent_name,
-                status="running",
-                prompt=prompt,
-                log_path=str(log_path),
-                started_at=datetime.utcnow(),
-            )
-            s.add(run)
-            s.flush()
-            run_id = run.id
-            emit_event(
-                s,
-                kind="stage.started",
-                task_id=task.id,
-                payload={
-                    "stage": item.stage,
-                    "agent": agent_name,
-                    "run_id": run_id,
-                },
-            )
-            s.commit()
-            wt_path = Path(task.worktree_path)
+                log_path = self._log_path()
+                run = StageRun(
+                    task_id=task.id,
+                    stage=item.stage,
+                    agent=agent_name,
+                    status="running",
+                    prompt=prompt,
+                    log_path=str(log_path),
+                    started_at=datetime.utcnow(),
+                )
+                s.add(run)
+                s.flush()
+                run_id = run.id
+                emit_event(
+                    s,
+                    kind="stage.started",
+                    task_id=task.id,
+                    payload={
+                        "stage": item.stage,
+                        "agent": agent_name,
+                        "run_id": run_id,
+                    },
+                )
+                s.commit()
+                wt_path = Path(task.worktree_path)
+        except Exception as e:
+            self._mark_setup_failed(item, e)
+            return
 
         # 2. Spawn subprocess and stream output
         verdict, exit_code, stdout = await self._spawn(adapter, prompt, wt_path, run_id, log_path)
@@ -220,6 +224,23 @@ class RunnerService:
             s.commit()
         if next_enqueue is not None:
             await self.enqueue(*next_enqueue)
+
+    def _mark_setup_failed(self, item: _QueuedStage, err: BaseException) -> None:
+        # Pre-row-creation failures must not silently abandon the task.
+        log.exception("stage setup failed for task %s stage %s", item.task_id, item.stage)
+        with self._sf() as s:
+            task = s.get(Task, item.task_id)
+            if task is None:
+                return
+            task.needs_attention = True
+            task.attention_reason = f"{item.stage} setup failed: {err}"
+            emit_event(
+                s,
+                kind="task.needs_attention",
+                task_id=task.id,
+                payload={"reason": task.attention_reason},
+            )
+            s.commit()
 
     def _build_pr_body(self, task: Task) -> str:
         lines = [task.description or "", "", "Stage runs:"]
