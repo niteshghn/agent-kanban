@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -61,3 +62,103 @@ async def test_execute_stage_creates_passed_run(runner, session, tmp_repo):
     assert runs[0].status == "passed"
     assert runs[0].verdict_summary == "done"
     assert Path(runs[0].log_path).read_text().count("hello world") == 1
+
+
+async def test_passed_code_advances_and_enqueues_review(runner, session, tmp_repo):
+    task = _seed(session, tmp_repo)
+    runner._wt.worktree_root = tmp_repo.parent / "wt"
+    enqueued = []
+
+    original = runner.enqueue
+
+    async def spy(task_id, stage, retry_notes=None):
+        enqueued.append((task_id, stage))
+        await original(task_id, stage, retry_notes)
+
+    runner.enqueue = spy
+    await runner._execute_stage(
+        __import__("agent_kanban.runner", fromlist=["_QueuedStage"])._QueuedStage(
+            task.id, "code", None
+        )
+    )
+    session.expire_all()
+    refreshed = session.get(Task, task.id)
+    assert refreshed.state == "CODE_REVIEW"
+    assert enqueued == [(task.id, "review")]
+
+
+async def test_failed_sets_needs_attention(session, tmp_repo, tmp_path, session_factory):
+    cfg = AgentKanbanConfig()
+    cfg.runtime.log_dir = tmp_path / "logs"
+    runner = RunnerService(
+        session_factory=session_factory,
+        config=cfg,
+        worktree_manager=WorktreeManager(tmp_path / "wt-root"),
+        log_broker=LogBroker(),
+        adapter_factory=fake_factory("echo 'RESULT: FAIL — broke'"),
+    )
+    task = _seed(session, tmp_repo)
+    runner._wt.worktree_root = tmp_repo.parent / "wt"
+    await runner._execute_stage(
+        __import__("agent_kanban.runner", fromlist=["_QueuedStage"])._QueuedStage(
+            task.id, "code", None
+        )
+    )
+    session.expire_all()
+    refreshed = session.get(Task, task.id)
+    assert refreshed.needs_attention is True
+    assert "broke" in refreshed.attention_reason
+    assert refreshed.state == "IN_PROGRESS"  # state did not advance
+
+
+async def test_test_pass_opens_pr(session, tmp_repo, tmp_path, session_factory):
+    cfg = AgentKanbanConfig()
+    cfg.runtime.log_dir = tmp_path / "logs"
+    runner = RunnerService(
+        session_factory=session_factory,
+        config=cfg,
+        worktree_manager=WorktreeManager(tmp_path / "wt-root"),
+        log_broker=LogBroker(),
+        adapter_factory=fake_factory("echo 'RESULT: PASS — green'"),
+    )
+    task = _seed(session, tmp_repo)
+    runner._wt.worktree_root = tmp_repo.parent / "wt"
+    task.state = "TESTING"
+    session.add(
+        StageRun(
+            task_id=task.id,
+            stage="code",
+            agent="fake",
+            status="passed",
+            prompt="",
+            log_path="",
+            verdict_summary="ok",
+        )
+    )
+    session.add(
+        StageRun(
+            task_id=task.id,
+            stage="review",
+            agent="fake",
+            status="passed",
+            prompt="",
+            log_path="",
+            verdict_summary="ok",
+        )
+    )
+    session.commit()
+
+    with (
+        patch("agent_kanban.runner.gh_pr_create", return_value="https://github.com/o/r/pull/7"),
+        patch.object(WorktreeManager, "push_branch"),
+    ):
+        await runner._execute_stage(
+            __import__("agent_kanban.runner", fromlist=["_QueuedStage"])._QueuedStage(
+                task.id, "test", None
+            )
+        )
+    session.expire_all()
+    refreshed = session.get(Task, task.id)
+    assert refreshed.state == "READY_TO_SHIP"
+    assert refreshed.pr_url == "https://github.com/o/r/pull/7"
+    assert refreshed.pr_number == 7

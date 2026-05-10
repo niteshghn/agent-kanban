@@ -21,10 +21,12 @@ from agent_kanban.agents.protocol import AgentAdapter
 from agent_kanban.agents.registry import get_adapter
 from agent_kanban.config import AgentKanbanConfig
 from agent_kanban.events import emit_event
+from agent_kanban.git_ops.github import GhError, gh_pr_create
 from agent_kanban.git_ops.worktree import WorktreeManager
 from agent_kanban.log_broker import LogBroker
 from agent_kanban.models import StageRun, Task
 from agent_kanban.prompts import build_prompt
+from agent_kanban.state_machine import advance, next_stage_for
 from agent_kanban.verdict import StageVerdict
 
 log = logging.getLogger(__name__)
@@ -56,7 +58,7 @@ class RunnerService:
         self._sem = asyncio.Semaphore(config.concurrency.max_parallel_stage_runs)
         self._in_flight = 0
         self._loop_task: asyncio.Task | None = None
-        self._post_stage_hook = None  # Wired in Task 22
+        self._post_stage_hook = self._post_stage  # always wired
 
     @property
     def queue_depth(self) -> int:
@@ -167,6 +169,70 @@ class RunnerService:
         # 4. Post-stage actions (state transition, PR open) — wired in Task 22
         if self._post_stage_hook is not None:
             await self._post_stage_hook(run_id)
+
+    async def _post_stage(self, run_id: int) -> None:
+        next_enqueue: tuple[str, str] | None = None
+        with self._sf() as s:
+            run = s.get(StageRun, run_id)
+            task = run.task
+            if run.status == "passed":
+                if run.stage in ("code", "review"):
+                    task.state = advance(task.state, "passed")
+                    emit_event(s, kind="task.advanced", task_id=task.id, payload={"to": task.state})
+                    next_enqueue = (task.id, next_stage_for(run.stage))
+                elif run.stage == "test":
+                    # Push branch + open PR
+                    try:
+                        await asyncio.to_thread(
+                            self._wt.push_branch,
+                            worktree_path=Path(task.worktree_path),
+                        )
+                        pr_url = await asyncio.to_thread(
+                            gh_pr_create,
+                            cwd=Path(task.worktree_path),
+                            base=task.base_branch,
+                            head=task.branch_name,
+                            title=task.title,
+                            body=self._build_pr_body(task),
+                        )
+                        task.pr_url = pr_url
+                        task.pr_number = self._extract_pr_number(pr_url)
+                        task.state = advance(task.state, "passed")  # → READY_TO_SHIP
+                        emit_event(s, kind="pr.opened", task_id=task.id, payload={"url": pr_url})
+                    except (GhError, Exception) as e:
+                        task.needs_attention = True
+                        task.attention_reason = f"PR open failed: {e}"
+                        emit_event(
+                            s,
+                            kind="task.needs_attention",
+                            task_id=task.id,
+                            payload={"reason": task.attention_reason},
+                        )
+            else:  # failed | inconclusive
+                task.needs_attention = True
+                task.attention_reason = f"{run.stage} {run.status}: {run.verdict_summary}"
+                emit_event(
+                    s,
+                    kind="task.needs_attention",
+                    task_id=task.id,
+                    payload={"reason": task.attention_reason},
+                )
+            s.commit()
+        if next_enqueue is not None:
+            await self.enqueue(*next_enqueue)
+
+    def _build_pr_body(self, task: Task) -> str:
+        lines = [task.description or "", "", "Stage runs:"]
+        for r in task.stage_runs:
+            lines.append(f"- {r.stage} [{r.status}] {r.verdict_summary or ''}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _extract_pr_number(pr_url: str) -> int | None:
+        try:
+            return int(pr_url.rstrip("/").rsplit("/", 1)[-1])
+        except ValueError:
+            return None
 
     # ---- helpers ----
 
