@@ -7,8 +7,11 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
+from agent_kanban.api.app import create_app
+from agent_kanban.config import AgentKanbanConfig
 from agent_kanban.db import init_db, make_engine, make_session_factory
 
 
@@ -52,3 +55,23 @@ def tmp_repo(tmp_path: Path) -> Path:
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
     return repo
+
+
+@pytest.fixture
+def app(engine, tmp_path):
+    from agent_kanban.models import Base
+
+    cfg = AgentKanbanConfig()
+    cfg.runtime.log_dir = tmp_path / "logs"
+    cfg.runtime.log_dir.mkdir(parents=True, exist_ok=True)
+    cfg.runtime.worktree_root = tmp_path / "wt-root"
+    # Clean and initialize for each test (shared in-memory DB needs this)
+    Base.metadata.drop_all(engine)
+    init_db(engine)
+    return create_app(config=cfg, engine=engine)
+
+
+@pytest.fixture
+def client(app):
+    with TestClient(app) as c:
+        yield c

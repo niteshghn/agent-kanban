@@ -22,7 +22,15 @@ def make_engine(db_path: Path | str) -> Engine:
         url = f"sqlite:///{db_path}"
     else:
         url = db_path
-    engine = create_engine(url, future=True)
+
+    # For in-memory SQLite, use shared URI to allow cross-connection + cross-thread access
+    # (needed for TestClient which uses thread pools)
+    connect_args = {}
+    if url == "sqlite:///:memory:":
+        url = "sqlite:///file::memory:?cache=shared&uri=true"
+        connect_args["check_same_thread"] = False
+
+    engine = create_engine(url, future=True, connect_args=connect_args)
 
     @event.listens_for(engine, "connect")
     def _enable_fk(dbapi_conn, _conn_record):
