@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from agent_kanban.api import repos as repos_router
+from agent_kanban.api import tasks as tasks_router
 from agent_kanban.config import AgentKanbanConfig, load_config
 from agent_kanban.db import init_db, make_engine, make_session_factory
 
@@ -32,4 +33,5 @@ def create_app(*, config: AgentKanbanConfig | None = None, engine=None) -> FastA
     app.state.config = config
     app.state.engine = engine
     app.include_router(repos_router.router)
+    app.include_router(tasks_router.router)
     return app

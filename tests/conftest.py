@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from agent_kanban.api.app import create_app
 from agent_kanban.config import AgentKanbanConfig
 from agent_kanban.db import init_db, make_engine, make_session_factory
+from tests.fakes.fake_runner import FakeRunner
 
 
 @pytest.fixture
@@ -28,7 +29,13 @@ def session_factory(engine) -> sessionmaker[Session]:
 
 
 @pytest.fixture
-def session(session_factory) -> Iterator[Session]:
+def session(session_factory, engine) -> Iterator[Session]:
+    from agent_kanban.models import Base
+
+    # Reset database for test isolation
+    Base.metadata.drop_all(engine)
+    init_db(engine)
+
     s = session_factory()
     try:
         yield s
@@ -58,7 +65,12 @@ def tmp_repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def app(engine, tmp_path):
+def fake_runner():
+    return FakeRunner()
+
+
+@pytest.fixture
+def app(engine, tmp_path, fake_runner):
     from agent_kanban.models import Base
 
     cfg = AgentKanbanConfig()
@@ -68,7 +80,9 @@ def app(engine, tmp_path):
     # Clean and initialize for each test (shared in-memory DB needs this)
     Base.metadata.drop_all(engine)
     init_db(engine)
-    return create_app(config=cfg, engine=engine)
+    application = create_app(config=cfg, engine=engine)
+    application.state.runner = fake_runner
+    return application
 
 
 @pytest.fixture
