@@ -54,3 +54,7 @@ def test_create_all_and_insert_round_trip():
         assert loaded.repo.name == "mightybot"
         assert loaded.needs_attention is False
         assert isinstance(loaded.created_at, datetime)
+
+
+def test_session_fixture_works(session):
+    assert session.query.__name__ == "query"  # cheap smoke
